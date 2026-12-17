@@ -69,8 +69,130 @@ function rupiah($angka) {
     return "Rp" . number_format($angka, 0, ',', '.');
 }
 
+/*
+ * KONFIGURASI TOKO:
+ * Simpan key Midtrans di environment server, jangan di JavaScript/frontend.
+ * MIDTRANS_SERVER_KEY dan MIDTRANS_CLIENT_KEY didapat dari dashboard Midtrans.
+ */
+define('WHATSAPP_ADMIN', '628xxxxxxxxxx'); // GANTI dengan nomor WhatsApp admin
+define('MIDTRANS_SERVER_KEY', getenv('MIDTRANS_SERVER_KEY') ?: '');
+define('MIDTRANS_CLIENT_KEY', getenv('MIDTRANS_CLIENT_KEY') ?: '');
+define('MIDTRANS_PRODUCTION', getenv('MIDTRANS_PRODUCTION') === 'true');
+
+function buatSnapToken($transaksi) {
+    if (!MIDTRANS_SERVER_KEY || !MIDTRANS_CLIENT_KEY) {
+        throw new Exception('Server Key dan Client Key Midtrans belum dikonfigurasi di server.');
+    }
+
+    $baseUrl = MIDTRANS_PRODUCTION
+        ? 'https://app.midtrans.com/snap/v1/transactions'
+        : 'https://app.sandbox.midtrans.com/snap/v1/transactions';
+
+    $items = [];
+    foreach ($transaksi['items'] as $item) {
+        $items[] = [
+            'id' => (string)$item['produk']['id'],
+            'price' => (int)$item['produk']['harga'],
+            'quantity' => (int)$item['jumlah'],
+            'name' => substr($item['produk']['nama'], 0, 50)
+        ];
+    }
+
+    $payload = [
+        // Hanya tampilkan OVO, DANA, GoPay, dan QRIS.
+        // Kartu debit/kredit serta Virtual Account tidak diaktifkan.
+        'enabled_payments' => ['ovo', 'dana', 'gopay', 'other_qris'],
+        'transaction_details' => [
+            'order_id' => $transaksi['nomor'],
+            'gross_amount' => (int)$transaksi['total']
+        ],
+        'item_details' => $items,
+        'customer_details' => [
+            'first_name' => $transaksi['nama'],
+            'phone' => $transaksi['telepon'],
+            'billing_address' => ['address' => $transaksi['alamat']],
+            'shipping_address' => ['address' => $transaksi['alamat']]
+        ]
+    ];
+
+    $ch = curl_init($baseUrl);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_POST => true,
+        CURLOPT_HTTPHEADER => [
+            'Accept: application/json',
+            'Content-Type: application/json',
+            'Authorization: Basic ' . base64_encode(MIDTRANS_SERVER_KEY . ':')
+        ],
+        CURLOPT_POSTFIELDS => json_encode($payload),
+        CURLOPT_TIMEOUT => 30
+    ]);
+
+    $response = curl_exec($ch);
+    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $curlError = curl_error($ch);
+    curl_close($ch);
+
+    if ($response === false) {
+        throw new Exception('Gagal menghubungi Midtrans: ' . $curlError);
+    }
+
+    $result = json_decode($response, true);
+    if ($httpCode < 200 || $httpCode >= 300 || empty($result['token'])) {
+        $message = $result['error_messages'][0] ?? 'Respons Midtrans tidak valid.';
+        throw new Exception('Midtrans: ' . $message);
+    }
+
+    return $result['token'];
+}
+
 function e($teks) {
     return htmlspecialchars((string)$teks, ENT_QUOTES, 'UTF-8');
+}
+
+/* PENYIMPANAN PESANAN AGAR BISA DILACAK SETELAH HALAMAN DITUTUP */
+define('FILE_PESANAN', __DIR__ . '/pesanan_toko_laela.json');
+
+function bacaSemuaPesanan() {
+    if (!file_exists(FILE_PESANAN)) {
+        return [];
+    }
+
+    $isi = file_get_contents(FILE_PESANAN);
+    $data = json_decode($isi ?: '[]', true);
+    return is_array($data) ? $data : [];
+}
+
+function simpanSemuaPesanan($pesanan) {
+    $hasil = file_put_contents(
+        FILE_PESANAN,
+        json_encode($pesanan, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE),
+        LOCK_EX
+    );
+
+    if ($hasil === false) {
+        throw new Exception('Pesanan tidak dapat disimpan. Pastikan folder website memiliki izin tulis.');
+    }
+}
+
+function simpanPesanan($transaksi) {
+    $semua = bacaSemuaPesanan();
+    $semua[$transaksi['nomor']] = $transaksi;
+    simpanSemuaPesanan($semua);
+}
+
+function ambilPesanan($nomor, $telepon) {
+    $semua = bacaSemuaPesanan();
+    $data = $semua[$nomor] ?? null;
+
+    if (!$data) {
+        return null;
+    }
+
+    $teleponInput = preg_replace('/\\D+/', '', $telepon);
+    $teleponTersimpan = preg_replace('/\\D+/', '', $data['telepon'] ?? '');
+
+    return hash_equals($teleponTersimpan, $teleponInput) ? $data : null;
 }
 
 function gambar($jenis) {
@@ -178,9 +300,49 @@ foreach ($produk as $p) {
     }
 }
 
-/* CHECKOUT */
+/* LACAK DAN BATALKAN PESANAN */
 $pesanError = "";
+$pesanInfo = "";
+$pesananDilacak = null;
 
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['lacak_pesanan'])) {
+    $nomorCari = strtoupper(trim($_POST['nomor_pesanan'] ?? ''));
+    $teleponCari = trim($_POST['telepon_lacak'] ?? '');
+
+    if ($nomorCari && $teleponCari) {
+        $pesananDilacak = ambilPesanan($nomorCari, $teleponCari);
+    }
+
+    if (!$pesananDilacak) {
+        $pesanError = 'Pesanan tidak ditemukan. Periksa nomor pesanan dan nomor telepon.';
+    }
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['batalkan_pesanan'])) {
+    $nomorBatal = strtoupper(trim($_POST['nomor_batal'] ?? ''));
+    $teleponBatal = trim($_POST['telepon_batal'] ?? '');
+    $semuaPesanan = bacaSemuaPesanan();
+    $dataBatal = ambilPesanan($nomorBatal, $teleponBatal);
+
+    if (!$dataBatal) {
+        $pesanError = 'Pesanan tidak ditemukan atau data telepon tidak cocok.';
+    } elseif (in_array($dataBatal['status'], ['Dibatalkan', 'Pesanan selesai'], true)) {
+        $pesanError = 'Pesanan ini tidak dapat dibatalkan.';
+        $pesananDilacak = $dataBatal;
+    } else {
+        $dataBatal['status'] = 'Dibatalkan';
+        $dataBatal['riwayat_status'][] = [
+            'status' => 'Dibatalkan',
+            'tanggal' => date('d-m-Y H:i:s')
+        ];
+        $semuaPesanan[$nomorBatal] = $dataBatal;
+        simpanSemuaPesanan($semuaPesanan);
+        $pesananDilacak = $dataBatal;
+        $pesanInfo = 'Pesanan berhasil dibatalkan.';
+    }
+}
+
+/* CHECKOUT */
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['checkout'])) {
     $nama = trim($_POST['nama'] ?? '');
     $telepon = trim($_POST['telepon'] ?? '');
@@ -189,31 +351,48 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['checkout'])) {
 
     if (!$nama || !$telepon || !$alamat || !$metode || !$isiKeranjang) {
         $pesanError = "Lengkapi data pembelian dan keranjang terlebih dahulu.";
-    } elseif (!in_array($metode, ['Transfer Bank', 'COD'], true)) {
+    } elseif (!in_array($metode, ['Midtrans', 'COD'], true)) {
         $pesanError = "Metode pembayaran tidak valid.";
     } else {
-        $nomor = "TL-" . date("YmdHis");
+        $nomor = "TL-" . date("YmdHis") . "-" . random_int(100, 999);
         $tanggal = date("d-m-Y H:i:s");
 
-        $transaksi = [
+        $transaksiBaru = [
             "nomor" => $nomor,
             "tanggal" => $tanggal,
             "nama" => $nama,
             "telepon" => $telepon,
             "alamat" => $alamat,
             "metode" => $metode,
-            "status" => $metode === "COD"
-                ? "Menunggu pembayaran saat barang diterima"
-                : "Menunggu konfirmasi transfer",
+            "status" => "Pesanan dibuat",
+            "riwayat_status" => [
+                [
+                    "status" => "Pesanan dibuat",
+                    "tanggal" => $tanggal
+                ],
+                [
+                    "status" => "Menunggu konfirmasi admin",
+                    "tanggal" => $tanggal
+                ]
+            ],
             "items" => $isiKeranjang,
             "total" => $total
         ];
 
-        $_SESSION['transaksi'] = $transaksi;
-        $_SESSION['keranjang'] = [];
+        try {
+            if ($metode === 'Midtrans') {
+                $transaksiBaru['snap_token'] = buatSnapToken($transaksiBaru);
+            }
 
-        header("Location: index.php?struk=1#struk");
-        exit;
+            simpanPesanan($transaksiBaru);
+            $_SESSION['transaksi'] = $transaksiBaru;
+            $_SESSION['keranjang'] = [];
+
+            header("Location: index.php?struk=1#struk");
+            exit;
+        } catch (Exception $e) {
+            $pesanError = $e->getMessage();
+        }
     }
 }
 
@@ -695,6 +874,29 @@ footer {
     }
 }
 
+.success-message {
+    background:#e8f6ec;
+    color:#246b3a;
+    border:1px solid #b9e2c4;
+    padding:13px 16px;
+    border-radius:10px;
+}
+.status-order {
+    display:inline-block;
+    padding:5px 10px;
+    border-radius:20px;
+    background:#f8e5e9;
+    color:#70464f;
+    font-weight:bold;
+}
+.status-history {
+    padding-left:22px;
+    line-height:1.9;
+}
+.status-history small {
+    color:#98777a;
+}
+
 @media print {
     body * {
         visibility:hidden;
@@ -732,6 +934,7 @@ footer {
         <a href="#kategori">Kategori</a>
         <a href="#katalog">Produk</a>
         <a href="#tentang">Tentang</a>
+        <a href="#lacak">Lacak Pesanan</a>
         <a href="#keranjang" class="cart-link">
             Keranjang (<?= $totalItem ?>)
         </a>
@@ -940,7 +1143,7 @@ footer {
                 <label>Metode Pembayaran</label>
                 <select name="metode" required>
                     <option value="">Pilih metode pembayaran</option>
-                    <option value="Transfer Bank">Transfer Bank</option>
+                    <option value="Midtrans">E-Wallet (OVO, DANA, GoPay) + QRIS</option>
                     <option value="COD">Cash On Delivery (COD)</option>
                 </select>
             </div>
@@ -967,6 +1170,75 @@ footer {
 
     <?php endif; ?>
 
+</div>
+</section>
+
+<!-- LACAK PESANAN -->
+<section class="section" id="lacak">
+<div class="container">
+    <div class="section-title">
+        <h2>Lacak Pesanan</h2>
+        <p>Masukkan nomor pesanan dan nomor telepon yang digunakan saat checkout.</p>
+    </div>
+
+    <?php if ($pesanError): ?>
+        <div class="error" style="max-width:650px;margin:0 auto 18px"><?= e($pesanError) ?></div>
+    <?php endif; ?>
+    <?php if ($pesanInfo): ?>
+        <div class="success-message" style="max-width:650px;margin:0 auto 18px"><?= e($pesanInfo) ?></div>
+    <?php endif; ?>
+
+    <div class="checkout-box" style="max-width:650px;margin:0 auto">
+        <form method="POST" action="#lacak">
+            <div class="form-group">
+                <label>Nomor Pesanan</label>
+                <input type="text" name="nomor_pesanan" required placeholder="Contoh: TL-20261217080000-123">
+            </div>
+            <div class="form-group">
+                <label>Nomor Telepon</label>
+                <input type="tel" name="telepon_lacak" required placeholder="Nomor telepon saat checkout">
+            </div>
+            <button type="submit" name="lacak_pesanan" value="1" class="btn">Lacak Pesanan</button>
+        </form>
+    </div>
+
+    <?php if ($pesananDilacak): ?>
+        <div class="receipt" style="max-width:650px;margin:24px auto">
+            <h3>Detail Pesanan</h3>
+            <p><strong>No. Pesanan:</strong> <?= e($pesananDilacak['nomor']) ?></p>
+            <p><strong>Tanggal:</strong> <?= e($pesananDilacak['tanggal']) ?></p>
+            <p><strong>Nama:</strong> <?= e($pesananDilacak['nama']) ?></p>
+            <p><strong>Status:</strong> <span class="status-order"><?= e($pesananDilacak['status']) ?></span></p>
+            <p><strong>Total:</strong> <?= rupiah($pesananDilacak['total']) ?></p>
+
+            <h4>Riwayat Status</h4>
+            <ol class="status-history">
+                <?php foreach (($pesananDilacak['riwayat_status'] ?? []) as $riwayat): ?>
+                    <li><?= e($riwayat['status']) ?> <small>(<?= e($riwayat['tanggal']) ?>)</small></li>
+                <?php endforeach; ?>
+            </ol>
+
+            <?php if (!in_array($pesananDilacak['status'], ['Dibatalkan', 'Pesanan selesai'], true)): ?>
+                <form method="POST" action="#lacak" onsubmit="return confirm('Yakin ingin membatalkan pesanan ini?')">
+                    <input type="hidden" name="nomor_batal" value="<?= e($pesananDilacak['nomor']) ?>">
+                    <input type="hidden" name="telepon_batal" value="<?= e($pesananDilacak['telepon']) ?>">
+                    <button type="submit" name="batalkan_pesanan" value="1" class="btn btn-outline">Batalkan Pesanan</button>
+                </form>
+            <?php endif; ?>
+
+            <?php
+            $pesanKonfirmasi = "Halo Admin Toko Laela, saya ingin konfirmasi pesanan."
+                . "\\nNomor pesanan: " . $pesananDilacak['nomor']
+                . "\\nNama: " . $pesananDilacak['nama']
+                . "\\nTelepon: " . $pesananDilacak['telepon']
+                . "\\nMohon konfirmasi pesanan saya.";
+            $linkKonfirmasi = "https://wa.me/" . WHATSAPP_ADMIN . "?text=" . rawurlencode($pesanKonfirmasi);
+            ?>
+            <p style="margin-top:16px">
+                <a class="btn" target="_blank" rel="noopener" href="<?= e($linkKonfirmasi) ?>">Konfirmasi Pesanan via WhatsApp</a>
+            </p>
+        </div>
+    <?php endif; ?>
 </div>
 </section>
 
@@ -1024,6 +1296,35 @@ footer {
 
         <p>Metode: <?= e($transaksi['metode']) ?></p>
         <p>Status: <?= e($transaksi['status']) ?></p>
+        <p>Untuk melacak atau membatalkan pesanan, buka menu <strong>Lacak Pesanan</strong> dan masukkan nomor pesanan serta nomor telepon.</p>
+
+        <?php
+        $pesanWA = "Halo Admin Toko Laela, saya ingin konfirmasi pesanan."
+            . "\\nNo. Pesanan: " . $transaksi['nomor']
+            . "\\nNama: " . $transaksi['nama']
+            . "\\nTotal: " . rupiah($transaksi['total'])
+            . "\\nMetode: " . $transaksi['metode']
+            . "\\nDaftar pesanan:";
+        foreach ($transaksi['items'] as $baris) {
+            $pesanWA .= "\\n- " . $baris['produk']['nama'] . " x" . $baris['jumlah']
+                . " = " . rupiah($baris['subtotal']);
+        }
+        $pesanWA .= "\\nAlamat: " . $transaksi['alamat'];
+        $linkWA = "https://wa.me/" . WHATSAPP_ADMIN . "?text=" . rawurlencode($pesanWA);
+        ?>
+
+        <?php if ($transaksi['metode'] === 'Midtrans' && !empty($transaksi['snap_token'])): ?>
+            <p style="margin:18px 0 10px;font-weight:bold">Silakan selesaikan pembayaran melalui Midtrans:</p>
+            <button type="button" class="btn" id="bayar-midtrans">Bayar Sekarang</button>
+            <p style="font-size:12px;margin-top:8px;color:#98777a">
+                Metode pembayaran: OVO, DANA, GoPay, dan QRIS. Virtual Account serta kartu debit/kredit tidak disertakan.
+            </p>
+        <?php endif; ?>
+
+        <p style="text-align:center;margin-top:18px">
+            <a class="btn btn-outline" target="_blank" rel="noopener"
+               href="<?= e($linkWA) ?>">Hubungi Admin via WhatsApp</a>
+        </p>
 
         <hr>
 
@@ -1044,6 +1345,41 @@ footer {
             Kembali ke Toko
         </a>
     </div>
+
+    <?php if ($transaksi['metode'] === 'Midtrans' && !empty($transaksi['snap_token'])): ?>
+        <?php
+        $snapJsUrl = MIDTRANS_PRODUCTION
+            ? 'https://app.midtrans.com/snap/snap.js'
+            : 'https://app.sandbox.midtrans.com/snap/snap.js';
+        ?>
+        <script src="<?= e($snapJsUrl) ?>"
+                data-client-key="<?= e(MIDTRANS_CLIENT_KEY) ?>"></script>
+        <script>
+        document.getElementById('bayar-midtrans').addEventListener('click', function () {
+            if (!window.snap) {
+                alert('Layanan pembayaran belum siap. Periksa Client Key Midtrans.');
+                return;
+            }
+
+            window.snap.pay(<?= json_encode($transaksi['snap_token']) ?>, {
+                onSuccess: function () {
+                    alert('Pembayaran berhasil. Terima kasih telah berbelanja!');
+                    window.location.href = <?= json_encode($linkWA) ?>;
+                },
+                onPending: function () {
+                    alert('Pembayaran menunggu penyelesaian. Silakan ikuti instruksi pembayaran.');
+                    window.open(<?= json_encode($linkWA) ?>, '_blank');
+                },
+                onError: function () {
+                    alert('Pembayaran gagal. Silakan coba kembali atau hubungi admin.');
+                },
+                onClose: function () {
+                    alert('Popup pembayaran ditutup. Pesanan tetap tersimpan; Anda dapat mencoba bayar kembali.');
+                }
+            });
+        });
+        </script>
+    <?php endif; ?>
 
 </div>
 </section>
